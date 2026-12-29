@@ -5,7 +5,7 @@ import random
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import proxy
 from proxy.common.flag import flags
@@ -80,6 +80,10 @@ class ApiFaultInjectorPlugin(HttpProxyBasePlugin):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.filters: List[Dict[str, Any]] = []
+        # proxy.py always invokes handle_client_request() right after
+        # before_upstream_connection() for the same request, so faults would be
+        # injected twice.  Set by the first hook, consumed by the second one.
+        self._faults_already_injected = False
 
     def _apply_rate_limit(
         self, request: HttpParser, request_counts: Dict[str, List[datetime]]
@@ -187,9 +191,13 @@ class ApiFaultInjectorPlugin(HttpProxyBasePlugin):
         # Send the response
         self.client.queue(response)
 
-    def before_upstream_connection(self, request: HttpParser) -> HttpParser:
-        logger.debug("function: before_upstream_connection")
+    def _inject_faults(self, request: HttpParser) -> Optional[HttpParser]:
+        """
+        Apply the configured faults to a single client request.
 
+        Returns the request when it must reach the upstream server, or None
+        when a fault response has already been queued for the client.
+        """
         activity_summary["total_requests"] += 1
 
         if self.flags.throttle_rate is not None:
@@ -218,9 +226,26 @@ class ApiFaultInjectorPlugin(HttpProxyBasePlugin):
 
         return request
 
-    def handle_client_request(self, request: HttpParser) -> HttpParser:
+    def before_upstream_connection(self, request: HttpParser) -> Optional[HttpParser]:
+        logger.debug("function: before_upstream_connection")
+        # Faults are injected here so that no upstream connection is opened
+        # for a request we are going to answer ourselves.
+        self._faults_already_injected = True
+        return self._inject_faults(request)
+
+    def handle_client_request(self, request: HttpParser) -> Optional[HttpParser]:
         logger.debug("function: handle_client_request")
-        return self.before_upstream_connection(request)
+        if self._faults_already_injected:
+            # Called right after before_upstream_connection() for the same
+            # request, even when that hook returned None.  Faults are already
+            # injected: pass the request through untouched.
+            self._faults_already_injected = False
+            return request
+
+        # A request proxy.py never passes to before_upstream_connection():
+        # a pipelined one on a keep-alive connection, or one decrypted by TLS
+        # interception.  Inject the faults here instead.
+        return self._inject_faults(request)
 
     def on_client_connection_close(self) -> None:
         # Print activity summary report
